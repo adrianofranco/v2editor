@@ -11,9 +11,22 @@ use std::time::Instant;
 
 use eframe::egui::{self, Color32, TextureHandle};
 use encoding_rs::WINDOWS_1252;
+use vic2_game_data::GameData;
 use vic2_save_core::{Block, Item, Save, Scalar, Value};
 
+use crate::country::{self, CountryRef};
+use crate::theme;
+
 const SEARCH_CAP: usize = 1000;
+
+/// Modo de visualização principal.
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum View {
+    /// Painel de nação, amigável (Fase 2).
+    Dashboard,
+    /// Árvore crua da AST (modo avançado).
+    Tree,
+}
 
 // ---------------------------------------------------------------------------
 // Assets (carregados em runtime; ausência é tolerada)
@@ -46,7 +59,12 @@ pub fn load_icon() -> Option<egui::IconData> {
 }
 
 fn load_texture(ctx: &egui::Context, name: &str, bytes: &[u8]) -> Option<TextureHandle> {
-    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    // TGA não tem magic bytes confiáveis, então a auto-detecção falha nas
+    // bandeiras; caímos para o decoder TGA explícito.
+    let img = image::load_from_memory(bytes)
+        .or_else(|_| image::load_from_memory_with_format(bytes, image::ImageFormat::Tga))
+        .ok()?
+        .to_rgba8();
     let (w, h) = img.dimensions();
     let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
     Some(ctx.load_texture(name, color, egui::TextureOptions::LINEAR))
@@ -112,13 +130,26 @@ pub struct EditorApp {
 
     bg: Option<TextureHandle>,
     flag_cache: HashMap<String, Option<TextureHandle>>,
+
+    // Domínio / UX (Fases 1–2).
+    game_data: GameData,
+    view: View,
+    countries: Vec<CountryRef>,
+    /// Índice em `countries` do país aberto no dashboard.
+    selected_country: Option<usize>,
 }
 
 impl EditorApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial: Option<PathBuf>) -> Self {
+        theme::apply(&cc.egui_ctx);
         let bg = find_asset("backgrounds/load_bg.jpg")
             .and_then(|p| std::fs::read(p).ok())
             .and_then(|b| load_texture(&cc.egui_ctx, "bg", &b));
+        // Oráculo de vocabulário (opcional): sem ele, a UI degrada p/ índices crus.
+        let game_data = match find_asset("gamedata") {
+            Some(dir) => GameData::load(dir),
+            None => GameData::default(),
+        };
         let mut app = Self {
             path: None,
             save: None,
@@ -137,6 +168,10 @@ impl EditorApp {
             toast: None,
             bg,
             flag_cache: HashMap::new(),
+            game_data,
+            view: View::Dashboard,
+            countries: Vec::new(),
+            selected_country: None,
         };
         if let Some(p) = initial {
             app.start_load(&cc.egui_ctx, p);
@@ -179,6 +214,17 @@ impl EditorApp {
         match rx.try_recv() {
             Ok(Ok(l)) => {
                 self.path = Some(l.path);
+                // Varre países e seleciona o jogador para abrir no dashboard.
+                self.countries = country::scan(&l.save.root);
+                let player = country::player_tag(&l.save.root);
+                self.selected_country = player
+                    .and_then(|tag| self.countries.iter().position(|c| c.tag == tag))
+                    .or(if self.countries.is_empty() {
+                        None
+                    } else {
+                        Some(0)
+                    });
+                self.view = View::Dashboard;
                 self.save = Some(l.save);
                 self.meta = Some(Meta {
                     len: l.len,
@@ -402,6 +448,33 @@ impl EditorApp {
         tex
     }
 
+    /// Bandeira escolhendo a variante de governo (`TAG_<flag_type>.tga`), com
+    /// fallback para a bandeira base. `flag_type` vem de `governments.txt`.
+    fn flag_variant(
+        &mut self,
+        ctx: &egui::Context,
+        tag: &str,
+        flag_type: Option<&str>,
+    ) -> Option<TextureHandle> {
+        if let Some(ft) = flag_type {
+            let key = format!("{tag}_{ft}");
+            if let Some(cached) = self.flag_cache.get(&key) {
+                if cached.is_some() {
+                    return cached.clone();
+                }
+            } else {
+                let tex = find_asset(&format!("flags/{key}.tga"))
+                    .and_then(|p| std::fs::read(p).ok())
+                    .and_then(|b| load_texture(ctx, &format!("flag_{key}"), &b));
+                self.flag_cache.insert(key, tex.clone());
+                if tex.is_some() {
+                    return tex;
+                }
+            }
+        }
+        self.flag_texture(ctx, tag)
+    }
+
     // -- painéis -----------------------------------------------------------
 
     fn ui_menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -434,6 +507,13 @@ impl EditorApp {
             }
             if self.dirty {
                 ui.colored_label(Color32::from_rgb(240, 200, 80), "● editado");
+            }
+
+            if self.save.is_some() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.selectable_value(&mut self.view, View::Tree, "🌳 Árvore");
+                    ui.selectable_value(&mut self.view, View::Dashboard, "🏛 Painel");
+                });
             }
         });
     }
@@ -642,6 +722,194 @@ impl EditorApp {
         }
     }
 
+    // -- tela inicial ------------------------------------------------------
+
+    fn ui_landing(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.vertical_centered(|ui| {
+            ui.add_space(110.0);
+            ui.label(
+                egui::RichText::new("Editor de Save")
+                    .size(40.0)
+                    .color(theme::GOLD)
+                    .strong(),
+            );
+            ui.label(
+                egui::RichText::new("VICTORIA 2")
+                    .size(20.0)
+                    .color(theme::FAINT)
+                    .strong(),
+            );
+            ui.add_space(28.0);
+            if ui
+                .add(
+                    egui::Button::new(egui::RichText::new("📂   Abrir Save…").size(18.0))
+                        .min_size(egui::vec2(240.0, 48.0)),
+                )
+                .clicked()
+            {
+                self.pick_and_open(ctx);
+            }
+            ui.add_space(10.0);
+            ui.label(egui::RichText::new("ou arraste um arquivo .v2").color(theme::FAINT));
+        });
+    }
+
+    // -- dashboard de país -------------------------------------------------
+
+    fn ui_dashboard(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let Some(sel) = self.selected_country else {
+            ui.add_space(40.0);
+            ui.vertical_centered(|ui| ui.label("Nenhum país encontrado no save."));
+            return;
+        };
+
+        // Seletor de país (rótulo = TAG — nome base, busca por nome embutida).
+        let entries: Vec<(usize, String)> = self
+            .countries
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let name = self.game_data.loc(&c.tag).unwrap_or("");
+                let label = if name.is_empty() {
+                    c.tag.clone()
+                } else {
+                    format!("{} — {name}", c.tag)
+                };
+                (i, label)
+            })
+            .collect();
+        let current_label = entries
+            .iter()
+            .find(|(i, _)| *i == sel)
+            .map(|(_, l)| l.clone())
+            .unwrap_or_default();
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("País:").color(theme::FAINT));
+            egui::ComboBox::from_id_salt("country_picker")
+                .selected_text(current_label)
+                .width(280.0)
+                .show_ui(ui, |ui| {
+                    for (i, label) in &entries {
+                        ui.selectable_value(&mut self.selected_country, Some(*i), label);
+                    }
+                });
+        });
+        ui.separator();
+
+        // Resumo + traduções (borrow curto da AST e do oráculo).
+        let Some(country) = self.countries.get(sel) else {
+            return;
+        };
+        let root_index = country.root_index;
+        let summary = match &self.save {
+            Some(save) => country::summarize(&save.root, country),
+            None => return,
+        };
+        let gov = summary
+            .government_key
+            .as_deref()
+            .and_then(|k| self.game_data.government_by_key(k));
+        let flag_type = gov.and_then(|g| g.flag_type.clone());
+        let gov_name = summary
+            .government_key
+            .as_deref()
+            .map(|k| self.game_data.loc(k).unwrap_or(k).to_string());
+        let country_name = self
+            .game_data
+            .country_name(&summary.tag, summary.government_key.as_deref())
+            .unwrap_or(&summary.tag)
+            .to_string();
+        let culture_name = summary.primary_culture.as_deref().map(|c| {
+            // Cultura também tem chave de localização (ex.: "british").
+            self.game_data.loc(c).unwrap_or(c).to_string()
+        });
+        let capital_name = summary
+            .capital
+            .and_then(|id| u32::try_from(id).ok())
+            .and_then(|id| self.game_data.province_name(id).map(str::to_string));
+        let tag = summary.tag.clone();
+
+        // Cabeçalho: bandeira + nome + governo.
+        let flag = self.flag_variant(ctx, &tag, flag_type.as_deref());
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if let Some(tex) = &flag {
+                ui.add(
+                    egui::Image::new(egui::load::SizedTexture::from_handle(tex))
+                        .fit_to_exact_size(egui::vec2(96.0, 64.0)),
+                );
+            }
+            ui.vertical(|ui| {
+                ui.label(
+                    egui::RichText::new(&country_name)
+                        .size(28.0)
+                        .color(theme::GOLD)
+                        .strong(),
+                );
+                let mut sub = tag.clone();
+                if let Some(g) = &gov_name {
+                    sub = format!("{tag}  ·  {g}");
+                }
+                if summary.human {
+                    sub.push_str("  ·  👤 jogador");
+                }
+                ui.label(egui::RichText::new(sub).color(theme::FAINT));
+            });
+        });
+        ui.add_space(14.0);
+
+        // Cartões de métricas.
+        let civ = if summary.civilized {
+            "civilizado".to_string()
+        } else {
+            "não civilizado".to_string()
+        };
+        let cards: Vec<(&str, String)> = vec![
+            ("💰 Tesouro", fmt_money(summary.money)),
+            ("⭐ Prestígio", fmt_num(summary.prestige, 0)),
+            ("☠ Infâmia", fmt_num(summary.badboy, 1)),
+            ("🔬 Pesquisa", fmt_num(summary.research_points, 1)),
+            ("🏦 Base tributária", fmt_num(summary.tax_base, 0)),
+            ("🗳 Pluralidade", fmt_pct(summary.plurality)),
+            (
+                "🏛 Capital",
+                capital_name.unwrap_or_else(|| {
+                    summary
+                        .capital
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "—".into())
+                }),
+            ),
+            (
+                "🌍 Cultura principal",
+                culture_name.unwrap_or_else(|| "—".into()),
+            ),
+            ("📜 Status", civ),
+        ];
+        cards_grid(ui, &cards);
+
+        ui.add_space(16.0);
+        if ui.button("🌳 Inspecionar na árvore (avançado)").clicked() {
+            self.selected = Some(vec![root_index]);
+            self.expanded.insert(vec![root_index]);
+            self.rows_dirty = true;
+            self.view = View::Tree;
+        }
+        if self.game_data.governments.is_empty() {
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(
+                    "ⓘ dados do jogo não carregados — rode scripts/import-assets.sh \
+                     para nomes e bandeiras por governo.",
+                )
+                .color(theme::FAINT)
+                .size(12.0),
+            );
+        }
+    }
+
     fn paint_background(&self, ui: &egui::Ui) {
         if let Some(tex) = &self.bg {
             let rect = ui.max_rect();
@@ -658,10 +926,15 @@ impl eframe::App for EditorApp {
 
         egui::TopBottomPanel::top("menu").show(ctx, |ui| self.ui_menu(ui, ctx));
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| self.ui_status(ui));
-        egui::SidePanel::right("inspector")
-            .resizable(true)
-            .default_width(320.0)
-            .show(ctx, |ui| self.ui_inspector(ui, ctx));
+
+        // Inspetor só faz sentido no modo árvore (avançado).
+        if self.save.is_some() && self.view == View::Tree {
+            egui::SidePanel::right("inspector")
+                .resizable(true)
+                .default_width(320.0)
+                .show(ctx, |ui| self.ui_inspector(ui, ctx));
+        }
+
         egui::CentralPanel::default().show(ctx, |ui| {
             self.paint_background(ui);
             if self.loading.is_some() {
@@ -670,7 +943,14 @@ impl eframe::App for EditorApp {
                 });
                 return;
             }
-            self.ui_tree(ui);
+            if self.save.is_none() {
+                self.ui_landing(ui, ctx);
+                return;
+            }
+            match self.view {
+                View::Dashboard => self.ui_dashboard(ui, ctx),
+                View::Tree => self.ui_tree(ui),
+            }
         });
     }
 }
@@ -681,6 +961,82 @@ impl eframe::App for EditorApp {
 
 fn decode(bytes: &[u8]) -> String {
     WINDOWS_1252.decode(bytes).0.into_owned()
+}
+
+/// Agrupa milhares com `.` (estilo PT-BR): `38985` → `38.985`.
+fn group_thousands(n: i64) -> String {
+    let digits = n.unsigned_abs().to_string();
+    let len = digits.len();
+    let mut out = String::new();
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (len - i) % 3 == 0 {
+            out.push('.');
+        }
+        out.push(ch);
+    }
+    if n < 0 {
+        format!("-{out}")
+    } else {
+        out
+    }
+}
+
+fn fmt_money(v: Option<f64>) -> String {
+    match v {
+        Some(v) => format!("£ {}", group_thousands(v.round() as i64)),
+        None => "—".into(),
+    }
+}
+
+fn fmt_num(v: Option<f64>, dec: usize) -> String {
+    match v {
+        Some(v) if dec == 0 => group_thousands(v.round() as i64),
+        Some(v) => format!("{v:.dec$}"),
+        None => "—".into(),
+    }
+}
+
+fn fmt_pct(v: Option<f64>) -> String {
+    match v {
+        Some(v) => format!("{v:.1}%"),
+        None => "—".into(),
+    }
+}
+
+/// Renderiza os cartões de métrica em fileiras, com nº de colunas calculado da
+/// largura disponível (quebra determinística — `horizontal_wrapped` não quebrava
+/// com os frames de largura fixa).
+fn cards_grid(ui: &mut egui::Ui, cards: &[(&str, String)]) {
+    const CARD_W: f32 = 180.0;
+    let step = CARD_W + 12.0 * 2.0 + ui.spacing().item_spacing.x; // largura + margem + gap
+    let cols = ((ui.available_width() / step).floor() as usize).clamp(1, cards.len().max(1));
+    for chunk in cards.chunks(cols) {
+        ui.horizontal(|ui| {
+            for (title, value) in chunk {
+                metric_card(ui, title, value, CARD_W);
+            }
+        });
+    }
+}
+
+fn metric_card(ui: &mut egui::Ui, title: &str, value: &str, width: f32) {
+    egui::Frame::new()
+        .fill(theme::CARD)
+        .corner_radius(egui::CornerRadius::same(5))
+        .inner_margin(egui::Margin::same(12))
+        .stroke(egui::Stroke::new(1.0, theme::GOLD.gamma_multiply(0.4)))
+        .show(ui, |ui| {
+            ui.set_width(width);
+            ui.vertical(|ui| {
+                ui.label(egui::RichText::new(title).color(theme::FAINT).size(13.0));
+                ui.label(
+                    egui::RichText::new(value)
+                        .color(theme::PARCHMENT)
+                        .size(22.0)
+                        .strong(),
+                );
+            });
+        });
 }
 
 /// (label, preview, is_block, editable)

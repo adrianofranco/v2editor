@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 vic2-save-core = { path = "../vic2-save-core" }
+vic2-game-data = { path = "../vic2-game-data" }
 encoding_rs.workspace = true
 eframe = "0.31"
 rfd = "0.15"
