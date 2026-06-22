@@ -1,0 +1,11 @@
+[package]
+name = "vic2-game-data"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Oráculo de vocabulário: decodifica os números mágicos do save lendo os dados de definição da instalação do Victoria 2 (ver docs/decisions/0003-vic2-game-data.md)."
+
+[dependencies]
+vic2-save-core = { path = "../vic2-save-core" }
+encoding_rs.workspace = true

@@ -4,6 +4,7 @@ members = [
     "crates/vic2-save-core",
     "crates/vic2-save-cli",
     "crates/vic2-save-gui",
+    "crates/vic2-game-data",
 ]
 
 [workspace.package]

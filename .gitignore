@@ -5,6 +5,7 @@ Cargo.lock
 /assets/backgrounds/
 /assets/flags/
 /assets/icon/
+/assets/gamedata/
 *.v2
 .vscode/
 .idea/

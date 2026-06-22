@@ -25,5 +25,16 @@ if [[ -d "$GAME/gfx/loadingscreens" ]]; then
   cp -f "$GAME"/gfx/loadingscreens/*.dds "$DEST/backgrounds/loadingscreens/" 2>/dev/null || true
 fi
 
+# Dados de definição (oráculo de vocabulário — ver docs/decisions/0003-vic2-game-data.md).
+# São Clausewitz/CSV em CP1252, leves; decodificam os números mágicos do save.
+# Também proprietários da Paradox: ficam no .gitignore, fora de releases públicos.
+mkdir -p "$DEST/gamedata/common" "$DEST/gamedata/map" "$DEST/gamedata/localisation"
+for f in governments goods ideologies issues cultures religion pop_types cb_types countries; do
+  cp -f "$GAME/common/$f.txt" "$DEST/gamedata/common/" 2>/dev/null || echo "  aviso: common/$f.txt ausente" >&2
+done
+cp -f "$GAME/map/definition.csv" "$DEST/gamedata/map/" 2>/dev/null || echo "  aviso: map/definition.csv ausente" >&2
+cp -f "$GAME"/localisation/*.csv "$DEST/gamedata/localisation/" 2>/dev/null || true
+
 echo "OK: assets importados para $DEST"
 echo "  backgrounds: $(ls "$DEST/backgrounds" | wc -l) | flags: $(ls "$DEST/flags" | wc -l)"
+echo "  gamedata: $(ls "$DEST/gamedata/common" | wc -l) defs | $(ls "$DEST/gamedata/localisation" | wc -l) localisation csv"
