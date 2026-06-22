@@ -1,0 +1,6 @@
+# Cross-compile para Windows (x86_64-pc-windows-gnu) a partir do Linux.
+# O rust-std do target espera a variante posix (winpthreads) do MinGW; o pacote
+# mingw-w64 do Ubuntu instala win32 como padrão, então apontamos explicitamente.
+# Afeta SÓ o target windows-gnu — o build nativo Linux fica intacto.
+[target.x86_64-pc-windows-gnu]
+linker = "x86_64-w64-mingw32-gcc-posix"

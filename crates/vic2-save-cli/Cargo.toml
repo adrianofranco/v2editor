@@ -1,0 +1,17 @@
+[package]
+name = "vic2-save-cli"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "CLI do editor de saves do Victoria 2."
+
+[[bin]]
+name = "vic2"
+path = "src/main.rs"
+
+[dependencies]
+vic2-save-core = { path = "../vic2-save-core" }
+anyhow.workspace = true
+clap.workspace = true
+encoding_rs.workspace = true
