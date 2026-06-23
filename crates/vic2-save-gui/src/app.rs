@@ -15,6 +15,7 @@ use vic2_game_data::GameData;
 use vic2_save_core::{Block, Item, Save, Scalar, Value};
 
 use crate::country::{self, CountryRef};
+use crate::province::{self, ProvinceRef};
 use crate::theme;
 
 const SEARCH_CAP: usize = 1000;
@@ -24,6 +25,8 @@ const SEARCH_CAP: usize = 1000;
 enum View {
     /// Painel de nação, amigável (Fase 2).
     Dashboard,
+    /// Províncias e POPs (Fase 3).
+    Provinces,
     /// Árvore crua da AST (modo avançado).
     Tree,
 }
@@ -131,12 +134,20 @@ pub struct EditorApp {
     bg: Option<TextureHandle>,
     flag_cache: HashMap<String, Option<TextureHandle>>,
 
-    // Domínio / UX (Fases 1–2).
+    // Domínio / UX (Fases 1–3).
     game_data: GameData,
     view: View,
     countries: Vec<CountryRef>,
     /// Índice em `countries` do país aberto no dashboard.
     selected_country: Option<usize>,
+    /// Dashboard em modo edição (formulários) vs. visualização (cartões).
+    dash_edit: bool,
+    provinces: Vec<ProvinceRef>,
+    province_filter: String,
+    /// Índice em `provinces` da província aberta.
+    selected_province: Option<usize>,
+    /// `item_index` (dentro do bloco da província) do POP selecionado.
+    selected_pop: Option<usize>,
 }
 
 impl EditorApp {
@@ -172,6 +183,11 @@ impl EditorApp {
             view: View::Dashboard,
             countries: Vec::new(),
             selected_country: None,
+            dash_edit: false,
+            provinces: Vec::new(),
+            province_filter: String::new(),
+            selected_province: None,
+            selected_pop: None,
         };
         if let Some(p) = initial {
             app.start_load(&cc.egui_ctx, p);
@@ -224,6 +240,10 @@ impl EditorApp {
                     } else {
                         Some(0)
                     });
+                self.provinces = province::scan(&l.save.root);
+                self.province_filter.clear();
+                self.selected_province = None;
+                self.selected_pop = None;
                 self.view = View::Dashboard;
                 self.save = Some(l.save);
                 self.meta = Some(Meta {
@@ -512,6 +532,7 @@ impl EditorApp {
             if self.save.is_some() {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.selectable_value(&mut self.view, View::Tree, "🌳 Árvore");
+                    ui.selectable_value(&mut self.view, View::Provinces, "🗺 Províncias");
                     ui.selectable_value(&mut self.view, View::Dashboard, "🏛 Painel");
                 });
             }
@@ -858,55 +879,475 @@ impl EditorApp {
                 ui.label(egui::RichText::new(sub).color(theme::FAINT));
             });
         });
-        ui.add_space(14.0);
 
-        // Cartões de métricas.
-        let civ = if summary.civilized {
-            "civilizado".to_string()
-        } else {
-            "não civilizado".to_string()
-        };
-        let cards: Vec<(&str, String)> = vec![
-            ("💰 Tesouro", fmt_money(summary.money)),
-            ("⭐ Prestígio", fmt_num(summary.prestige, 0)),
-            ("☠ Infâmia", fmt_num(summary.badboy, 1)),
-            ("🔬 Pesquisa", fmt_num(summary.research_points, 1)),
-            ("🏦 Base tributária", fmt_num(summary.tax_base, 0)),
-            ("🗳 Pluralidade", fmt_pct(summary.plurality)),
-            (
-                "🏛 Capital",
-                capital_name.unwrap_or_else(|| {
-                    summary
-                        .capital
-                        .map(|c| c.to_string())
-                        .unwrap_or_else(|| "—".into())
-                }),
-            ),
-            (
-                "🌍 Cultura principal",
-                culture_name.unwrap_or_else(|| "—".into()),
-            ),
-            ("📜 Status", civ),
-        ];
-        cards_grid(ui, &cards);
+        // Linha de info read-only (capital/cultura ainda não editáveis aqui).
+        let capital_txt = capital_name.unwrap_or_else(|| {
+            summary
+                .capital
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "—".into())
+        });
+        let culture_txt = culture_name.unwrap_or_else(|| "—".into());
+        ui.label(
+            egui::RichText::new(format!(
+                "🏛 Capital: {capital_txt}    🌍 Cultura: {culture_txt}"
+            ))
+            .color(theme::FAINT),
+        );
+        ui.add_space(8.0);
 
-        ui.add_space(16.0);
-        if ui.button("🌳 Inspecionar na árvore (avançado)").clicked() {
+        // Alternância visualizar (cartões bonitos) ↔ editar (formulários).
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.dash_edit, false, "👁  Visualizar");
+            ui.selectable_value(&mut self.dash_edit, true, "✏  Editar");
+        });
+        ui.separator();
+
+        // --- Modo visualização: cartões read-only (Fase 2, restaurado) ---
+        if !self.dash_edit {
+            let mut cards: Vec<(String, String)> = Vec::new();
+            if let Some(v) = summary.money {
+                cards.push(("💰 Tesouro".into(), fmt_money(v)));
+            }
+            if let Some(v) = summary.prestige {
+                cards.push(("⭐ Prestígio".into(), fmt_num(v)));
+            }
+            if let Some(v) = summary.badboy {
+                cards.push(("☠ Infâmia".into(), fmt_num(v)));
+            }
+            if let Some(v) = summary.research_points {
+                cards.push(("🔬 Pesquisa".into(), fmt_num(v)));
+            }
+            if let Some(v) = summary.tax_base {
+                cards.push(("🏦 Base tributária".into(), fmt_money(v)));
+            }
+            if let Some(v) = summary.plurality {
+                cards.push(("🗳 Pluralidade".into(), fmt_pct(v)));
+            }
+            cards.push((
+                "📜 Civilizado".into(),
+                if summary.civilized { "sim" } else { "não" }.into(),
+            ));
+            cards.push(("🏛 Capital".into(), capital_txt.clone()));
+            cards.push(("🌍 Cultura".into(), culture_txt.clone()));
+            let techs = self
+                .save
+                .as_ref()
+                .map(|s| country::technologies(&s.root, root_index))
+                .unwrap_or_default();
+            if !techs.is_empty() {
+                let researched = techs.iter().filter(|(_, r)| *r).count();
+                cards.push((
+                    "🔬 Tecnologias".into(),
+                    format!("{researched} / {}", techs.len()),
+                ));
+            }
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    cards_grid(ui, &cards);
+                    if self.game_data.governments.is_empty() {
+                        ui.add_space(12.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "ⓘ dados do jogo não carregados — rode \
+                                 scripts/import-assets.sh para nomes, bandeiras e edição.",
+                            )
+                            .color(theme::FAINT)
+                            .size(12.0),
+                        );
+                    }
+                });
+            return;
+        }
+
+        // Edições coletadas durante a UI e aplicadas ao final (evita conflito de
+        // borrow com a AST). Cada uma é diff mínima via `country::set_field`.
+        let mut edits: Vec<(String, String)> = Vec::new();
+        let mut tech_edits: Vec<(String, bool)> = Vec::new();
+        let mut goto_tree = false;
+        // Estado atual das techs (lista pequena; computada uma vez por frame).
+        let techs = self
+            .save
+            .as_ref()
+            .map(|s| country::technologies(&s.root, root_index))
+            .unwrap_or_default();
+
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                section_header(ui, "💰 Economia & Estado");
+                egui::Grid::new("econ_grid")
+                    .num_columns(2)
+                    .spacing([16.0, 8.0])
+                    .show(ui, |ui| {
+                        if let Some(v) = summary.money {
+                            num_row(ui, "💰 Tesouro (£)", v, 50.0, "money", &mut edits);
+                        }
+                        if let Some(v) = summary.prestige {
+                            num_row(ui, "⭐ Prestígio", v, 0.5, "prestige", &mut edits);
+                        }
+                        if let Some(v) = summary.badboy {
+                            num_row(ui, "☠ Infâmia", v, 0.1, "badboy", &mut edits);
+                        }
+                        if let Some(v) = summary.research_points {
+                            num_row(ui, "🔬 Pesquisa", v, 0.5, "research_points", &mut edits);
+                        }
+                        if let Some(v) = summary.tax_base {
+                            num_row(ui, "🏦 Base tributária", v, 5.0, "tax_base", &mut edits);
+                        }
+                        if let Some(v) = summary.plurality {
+                            num_row(ui, "🗳 Pluralidade (%)", v, 0.2, "plurality", &mut edits);
+                        }
+                        // Civilizado (yes/no).
+                        ui.label("📜 Civilizado");
+                        let mut civ = summary.civilized;
+                        if ui.checkbox(&mut civ, "").changed() {
+                            edits.push(("civilized".into(), if civ { "yes" } else { "no" }.into()));
+                        }
+                        ui.end_row();
+                    });
+
+                section_header(ui, "🏛 Governo & Política");
+                let loc = |s: &str| self.game_data.loc(s).unwrap_or(s).to_string();
+                egui::Grid::new("politics_grid")
+                    .num_columns(2)
+                    .spacing([16.0, 8.0])
+                    .show(ui, |ui| {
+                        // Governo: dropdown das chaves de governments.txt.
+                        if let Some(current) = &summary.government_key {
+                            ui.label("Governo");
+                            egui::ComboBox::from_id_salt("gov_pick")
+                                .selected_text(loc(current))
+                                .width(240.0)
+                                .show_ui(ui, |ui| {
+                                    for g in &self.game_data.governments {
+                                        if ui
+                                            .selectable_label(&g.key == current, loc(&g.key))
+                                            .clicked()
+                                        {
+                                            edits.push(("government".into(), g.key.clone()));
+                                        }
+                                    }
+                                });
+                            ui.end_row();
+                        }
+                        // Reformas: cada categoria de issues.txt presente no país.
+                        if let Some(save) = &self.save {
+                            for cat in &self.game_data.issues.categories {
+                                let Some(current) =
+                                    country::field_str(&save.root, root_index, &cat.key)
+                                else {
+                                    continue;
+                                };
+                                ui.label(loc(&cat.key));
+                                egui::ComboBox::from_id_salt(&cat.key)
+                                    .selected_text(loc(&current))
+                                    .width(240.0)
+                                    .show_ui(ui, |ui| {
+                                        for opt in &cat.options {
+                                            if ui
+                                                .selectable_label(opt == &current, loc(opt))
+                                                .clicked()
+                                            {
+                                                edits.push((cat.key.clone(), opt.clone()));
+                                            }
+                                        }
+                                    });
+                                ui.end_row();
+                            }
+                        }
+                    });
+
+                // --- Tecnologia: checkbox "pesquisada" por tech ---
+                if !techs.is_empty() {
+                    let researched = techs.iter().filter(|(_, r)| *r).count();
+                    section_header(
+                        ui,
+                        &format!("🔬 Tecnologia  ({researched}/{} pesquisadas)", techs.len()),
+                    );
+                    egui::Grid::new("tech_grid")
+                        .num_columns(2)
+                        .spacing([24.0, 4.0])
+                        .show(ui, |ui| {
+                            for (i, (name, done)) in techs.iter().enumerate() {
+                                let mut checked = *done;
+                                if ui.checkbox(&mut checked, loc(name)).changed() {
+                                    tech_edits.push((name.clone(), checked));
+                                }
+                                // Duas techs por linha.
+                                if i % 2 == 1 {
+                                    ui.end_row();
+                                }
+                            }
+                        });
+                }
+
+                ui.add_space(16.0);
+                if ui.button("🌳 Inspecionar na árvore (avançado)").clicked() {
+                    goto_tree = true;
+                }
+                if self.game_data.governments.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "ⓘ dados do jogo não carregados — rode scripts/import-assets.sh \
+                             para nomes, bandeiras e edição por dropdown.",
+                        )
+                        .color(theme::FAINT)
+                        .size(12.0),
+                    );
+                }
+            });
+
+        // Aplica as edições (diff mínimo). Valores são ASCII → CP1252 trivial.
+        if !edits.is_empty() || !tech_edits.is_empty() {
+            if let Some(save) = self.save.as_mut() {
+                for (key, val) in &edits {
+                    let (enc, _, unmappable) = WINDOWS_1252.encode(val);
+                    if unmappable {
+                        continue;
+                    }
+                    country::set_field(save, root_index, key, &enc);
+                }
+                for (name, researched) in &tech_edits {
+                    country::set_tech(save, root_index, name, *researched);
+                }
+            }
+            self.dirty = true;
+            self.rows_dirty = true;
+        }
+
+        if goto_tree {
             self.selected = Some(vec![root_index]);
             self.expanded.insert(vec![root_index]);
             self.rows_dirty = true;
             self.view = View::Tree;
         }
-        if self.game_data.governments.is_empty() {
-            ui.add_space(8.0);
-            ui.label(
-                egui::RichText::new(
-                    "ⓘ dados do jogo não carregados — rode scripts/import-assets.sh \
-                     para nomes e bandeiras por governo.",
-                )
-                .color(theme::FAINT)
-                .size(12.0),
-            );
+    }
+
+    // -- províncias & POPs -------------------------------------------------
+
+    fn ui_provinces(&mut self, ui: &mut egui::Ui) {
+        // --- Pré-cálculo de tudo que depende de save/game_data (owned), para a
+        // UI poder mutar seleção/filtro sem conflito de borrow com a AST. ---
+        let filter = self.province_filter.trim().to_lowercase();
+        let filtered: Vec<(usize, String)> = self
+            .provinces
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| {
+                let name = if p.name.is_empty() {
+                    self.game_data.province_name(p.id).unwrap_or("").to_string()
+                } else {
+                    p.name.clone()
+                };
+                let label = format!(
+                    "{} — {}",
+                    p.id,
+                    if name.is_empty() { "(sem nome)" } else { &name }
+                );
+                (filter.is_empty() || label.to_lowercase().contains(&filter)).then_some((i, label))
+            })
+            .collect();
+
+        let prov_root_index = self
+            .selected_province
+            .and_then(|i| self.provinces.get(i))
+            .map(|p| p.root_index);
+        let detail_pop = self.selected_pop;
+
+        let pops: Vec<province::PopRef> = match (prov_root_index, &self.save) {
+            (Some(idx), Some(save)) => province::pops(&save.root, idx),
+            _ => Vec::new(),
+        };
+
+        // Resumo do POP em detalhe + barras nomeadas (owned).
+        let summary = match (prov_root_index, detail_pop, &self.save) {
+            (Some(pi), Some(popi), Some(save)) => {
+                Some(province::summarize_pop(&save.root, pi, popi))
+            }
+            _ => None,
+        };
+        let loc_name = |key: &str| self.game_data.loc(key).unwrap_or(key).to_string();
+        // Barras carregam o `id` para permitir edição diff-mínima por entrada.
+        let ideology_bars: Vec<(u32, String, f64)> = summary
+            .as_ref()
+            .map(|s| {
+                s.ideology
+                    .iter()
+                    .map(|(id, pct)| {
+                        let key = self
+                            .game_data
+                            .ideology_by_id(*id)
+                            .map(|i| i.key.clone())
+                            .unwrap_or_else(|| format!("#{id}"));
+                        (*id, loc_name(&key), *pct)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let issue_bars: Vec<(u32, String, f64)> = summary
+            .as_ref()
+            .map(|s| {
+                s.issues
+                    .iter()
+                    .map(|(id, pct)| {
+                        let key = self
+                            .game_data
+                            .issue_option_by_id(*id)
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("#{id}"));
+                        (*id, loc_name(&key), *pct)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut pop_edits: Vec<(&'static str, String)> = Vec::new();
+        // Edições de distribuição: (`"ideology"|"issues"`, id, token).
+        let mut dist_edits: Vec<(&'static str, u32, String)> = Vec::new();
+
+        ui.add_space(6.0);
+        ui.horizontal_top(|ui| {
+            // ===== Coluna esquerda: províncias + POPs =====
+            ui.vertical(|ui| {
+                ui.set_width(300.0);
+                ui.horizontal(|ui| {
+                    ui.label("🔎");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.province_filter)
+                            .hint_text("filtrar por id/nome…")
+                            .desired_width(220.0),
+                    );
+                });
+                ui.label(
+                    egui::RichText::new(format!("{} província(s)", filtered.len()))
+                        .color(theme::FAINT)
+                        .size(12.0),
+                );
+                ui.separator();
+                let row_h = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
+                egui::ScrollArea::vertical()
+                    .id_salt("prov_list")
+                    .auto_shrink([false, false])
+                    .max_height(240.0)
+                    .show_rows(ui, row_h, filtered.len(), |ui, range| {
+                        for r in range {
+                            let (real_idx, label) = &filtered[r];
+                            let sel = self.selected_province == Some(*real_idx);
+                            if ui.selectable_label(sel, label).clicked() {
+                                self.selected_province = Some(*real_idx);
+                                self.selected_pop = None;
+                            }
+                        }
+                    });
+                ui.separator();
+                if !pops.is_empty() {
+                    ui.label(egui::RichText::new("POPs").color(theme::GOLD).strong());
+                    egui::ScrollArea::vertical()
+                        .id_salt("pop_list")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for p in &pops {
+                                let sel = self.selected_pop == Some(p.item_index);
+                                if ui.selectable_label(sel, &p.kind).clicked() {
+                                    self.selected_pop = Some(p.item_index);
+                                }
+                            }
+                        });
+                } else if self.selected_province.is_some() {
+                    ui.label(egui::RichText::new("(sem POPs)").color(theme::FAINT));
+                }
+            });
+            ui.separator();
+
+            // ===== Coluna direita: detalhe do POP =====
+            ui.vertical(|ui| {
+                let Some(summary) = &summary else {
+                    ui.add_space(20.0);
+                    ui.label(
+                        egui::RichText::new("Selecione uma província e um POP à esquerda.")
+                            .color(theme::FAINT),
+                    );
+                    return;
+                };
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(&summary.kind)
+                        .size(24.0)
+                        .color(theme::GOLD)
+                        .strong(),
+                );
+                if let (Some(c), Some(r)) = (&summary.culture, &summary.religion) {
+                    ui.label(
+                        egui::RichText::new(format!("{} · {}", loc_name(c), loc_name(r)))
+                            .color(theme::FAINT),
+                    );
+                }
+                ui.add_space(8.0);
+
+                egui::Grid::new("pop_grid")
+                    .num_columns(2)
+                    .spacing([16.0, 8.0])
+                    .show(ui, |ui| {
+                        if let Some(sz) = summary.size {
+                            ui.label("👥 Tamanho");
+                            let mut v = sz;
+                            if ui.add(egui::DragValue::new(&mut v).speed(10.0)).changed() {
+                                pop_edits.push(("size", v.max(0).to_string()));
+                            }
+                            ui.end_row();
+                        }
+                        if let Some(m) = summary.money {
+                            ui.label("💰 Dinheiro");
+                            let mut v = m;
+                            if ui.add(egui::DragValue::new(&mut v).speed(1.0)).changed() {
+                                pop_edits.push(("money", fmt_f64_token(v)));
+                            }
+                            ui.end_row();
+                        }
+                    });
+
+                if !ideology_bars.is_empty() {
+                    section_header(ui, "🎭 Ideologia");
+                    dist_grid(
+                        ui,
+                        "ideology_grid",
+                        "ideology",
+                        &ideology_bars,
+                        &mut dist_edits,
+                    );
+                }
+                if !issue_bars.is_empty() {
+                    section_header(ui, "🗳 Questões");
+                    dist_grid(ui, "issues_grid", "issues", &issue_bars, &mut dist_edits);
+                }
+            });
+        });
+
+        // Aplica as edições do POP (diff mínimo) ao alvo renderizado no detalhe.
+        if !pop_edits.is_empty() || !dist_edits.is_empty() {
+            if let (Some(pi), Some(popi), Some(save)) =
+                (prov_root_index, detail_pop, self.save.as_mut())
+            {
+                for (key, val) in &pop_edits {
+                    let (enc, _, unmappable) = WINDOWS_1252.encode(val);
+                    if unmappable {
+                        continue;
+                    }
+                    province::set_pop_scalar(save, pi, popi, key, &enc);
+                }
+                for (dist, id, val) in &dist_edits {
+                    let (enc, _, unmappable) = WINDOWS_1252.encode(val);
+                    if unmappable {
+                        continue;
+                    }
+                    province::set_pop_dist(save, pi, popi, dist, *id, &enc);
+                }
+                self.dirty = true;
+                self.rows_dirty = true;
+            }
         }
     }
 
@@ -949,6 +1390,7 @@ impl eframe::App for EditorApp {
             }
             match self.view {
                 View::Dashboard => self.ui_dashboard(ui, ctx),
+                View::Provinces => self.ui_provinces(ui),
                 View::Tree => self.ui_tree(ui),
             }
         });
@@ -963,80 +1405,157 @@ fn decode(bytes: &[u8]) -> String {
     WINDOWS_1252.decode(bytes).0.into_owned()
 }
 
-/// Agrupa milhares com `.` (estilo PT-BR): `38985` → `38.985`.
+/// Título de seção do dashboard (dourado).
+fn section_header(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(12.0);
+    ui.label(
+        egui::RichText::new(text)
+            .size(17.0)
+            .color(theme::GOLD)
+            .strong(),
+    );
+    ui.add_space(2.0);
+}
+
+/// Linha de grade com rótulo + `DragValue`; registra a edição (chave→token) se
+/// o valor mudou. O token preserva o estilo `.000` do jogo para inteiros.
+fn num_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: f64,
+    speed: f64,
+    key: &str,
+    edits: &mut Vec<(String, String)>,
+) {
+    ui.label(label);
+    let mut v = value;
+    if ui.add(egui::DragValue::new(&mut v).speed(speed)).changed() {
+        edits.push((key.to_string(), fmt_f64_token(v)));
+    }
+    ui.end_row();
+}
+
+/// Grade editável de uma distribuição de POP (ideologia/questões): por entrada,
+/// nome + `DragValue` (0–100, uma casa) + barra de proporção. Edições viram
+/// `(dist, id, token)` no `.000` do jogo, aplicadas por diff mínimo.
+fn dist_grid(
+    ui: &mut egui::Ui,
+    grid_id: &str,
+    dist: &'static str,
+    bars: &[(u32, String, f64)],
+    edits: &mut Vec<(&'static str, u32, String)>,
+) {
+    egui::Grid::new(grid_id)
+        .num_columns(3)
+        .spacing([10.0, 6.0])
+        .show(ui, |ui| {
+            for (id, name, pct) in bars {
+                ui.label(name);
+                let mut v = *pct;
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut v)
+                            .speed(0.1)
+                            .range(0.0..=100.0)
+                            .suffix("%"),
+                    )
+                    .changed()
+                {
+                    edits.push((dist, *id, fmt_f64_token(v)));
+                }
+                ui.add(
+                    egui::ProgressBar::new(*pct as f32 / 100.0)
+                        .desired_width(120.0)
+                        .desired_height(8.0),
+                );
+                ui.end_row();
+            }
+        });
+}
+
+/// Grade responsiva de cartões de métrica (modo visualização do dashboard). O
+/// número de colunas é calculado pela largura disponível.
+fn cards_grid(ui: &mut egui::Ui, cards: &[(String, String)]) {
+    const CARD_W: f32 = 172.0;
+    let cols = ((ui.available_width() / (CARD_W + 8.0)).floor() as usize).max(1);
+    egui::Grid::new("dash_cards")
+        .spacing([8.0, 8.0])
+        .show(ui, |ui| {
+            for (i, (label, value)) in cards.iter().enumerate() {
+                metric_card(ui, label, value, CARD_W);
+                if (i + 1) % cols == 0 {
+                    ui.end_row();
+                }
+            }
+        });
+}
+
+/// Um cartão de métrica: rótulo apagado em cima, valor dourado em destaque.
+fn metric_card(ui: &mut egui::Ui, label: &str, value: &str, width: f32) {
+    egui::Frame::new()
+        .fill(theme::CARD)
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_width(width);
+            ui.vertical(|ui| {
+                ui.label(egui::RichText::new(label).color(theme::FAINT).size(12.0));
+                ui.label(
+                    egui::RichText::new(value)
+                        .color(theme::GOLD_BRIGHT)
+                        .size(20.0)
+                        .strong(),
+                );
+            });
+        });
+}
+
+/// Valor monetário com separador de milhar (`£ 1.234.567`).
+fn fmt_money(v: f64) -> String {
+    format!("£ {}", group_thousands(v.round() as i64))
+}
+
+/// Número com separador de milhar e até uma casa decimal quando relevante.
+fn fmt_num(v: f64) -> String {
+    if (v.round() - v).abs() < 0.05 {
+        group_thousands(v.round() as i64)
+    } else {
+        format!("{v:.1}")
+    }
+}
+
+/// Percentual com uma casa.
+fn fmt_pct(v: f64) -> String {
+    format!("{v:.1}%")
+}
+
+/// Agrupa milhares com `.` (estilo pt-BR), preservando sinal.
 fn group_thousands(n: i64) -> String {
+    let neg = n < 0;
     let digits = n.unsigned_abs().to_string();
-    let len = digits.len();
     let mut out = String::new();
-    for (i, ch) in digits.chars().enumerate() {
-        if i > 0 && (len - i) % 3 == 0 {
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
             out.push('.');
         }
-        out.push(ch);
+        out.push(c);
     }
-    if n < 0 {
+    if neg {
         format!("-{out}")
     } else {
         out
     }
 }
 
-fn fmt_money(v: Option<f64>) -> String {
-    match v {
-        Some(v) => format!("£ {}", group_thousands(v.round() as i64)),
-        None => "—".into(),
+/// Formata um `f64` como token Clausewitz: inteiros viram `n.000`; frações são
+/// emitidas com até 5 casas, sem zeros à direita supérfluos.
+fn fmt_f64_token(v: f64) -> String {
+    if (v.round() - v).abs() < 1e-9 {
+        format!("{v:.3}")
+    } else {
+        let s = format!("{v:.5}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
     }
-}
-
-fn fmt_num(v: Option<f64>, dec: usize) -> String {
-    match v {
-        Some(v) if dec == 0 => group_thousands(v.round() as i64),
-        Some(v) => format!("{v:.dec$}"),
-        None => "—".into(),
-    }
-}
-
-fn fmt_pct(v: Option<f64>) -> String {
-    match v {
-        Some(v) => format!("{v:.1}%"),
-        None => "—".into(),
-    }
-}
-
-/// Renderiza os cartões de métrica em fileiras, com nº de colunas calculado da
-/// largura disponível (quebra determinística — `horizontal_wrapped` não quebrava
-/// com os frames de largura fixa).
-fn cards_grid(ui: &mut egui::Ui, cards: &[(&str, String)]) {
-    const CARD_W: f32 = 180.0;
-    let step = CARD_W + 12.0 * 2.0 + ui.spacing().item_spacing.x; // largura + margem + gap
-    let cols = ((ui.available_width() / step).floor() as usize).clamp(1, cards.len().max(1));
-    for chunk in cards.chunks(cols) {
-        ui.horizontal(|ui| {
-            for (title, value) in chunk {
-                metric_card(ui, title, value, CARD_W);
-            }
-        });
-    }
-}
-
-fn metric_card(ui: &mut egui::Ui, title: &str, value: &str, width: f32) {
-    egui::Frame::new()
-        .fill(theme::CARD)
-        .corner_radius(egui::CornerRadius::same(5))
-        .inner_margin(egui::Margin::same(12))
-        .stroke(egui::Stroke::new(1.0, theme::GOLD.gamma_multiply(0.4)))
-        .show(ui, |ui| {
-            ui.set_width(width);
-            ui.vertical(|ui| {
-                ui.label(egui::RichText::new(title).color(theme::FAINT).size(13.0));
-                ui.label(
-                    egui::RichText::new(value)
-                        .color(theme::PARCHMENT)
-                        .size(22.0)
-                        .strong(),
-                );
-            });
-        });
 }
 
 /// (label, preview, is_block, editable)

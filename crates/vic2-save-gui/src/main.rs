@@ -6,6 +6,7 @@
 
 mod app;
 mod country;
+mod province;
 mod theme;
 
 use eframe::egui;
