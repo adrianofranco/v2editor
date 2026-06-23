@@ -3,7 +3,7 @@
 //! POP) e edita por diff mínimo (CLAUDE.md §2, §5).
 
 use encoding_rs::WINDOWS_1252;
-use vic2_save_core::{Block, Item, Save, Scalar, ScalarKind, Value};
+use vic2_save_core::{Block, Item, Scalar, ScalarKind, Value};
 
 /// Os 12 tipos de POP (CLAUDE.md §5).
 pub const POP_TYPES: [&str; 12] = [
@@ -219,98 +219,66 @@ pub fn summarize_pop(root: &Block, prov_root_index: usize, pop_item_index: usize
     summary
 }
 
-/// **Edição diff mínima** de um campo escalar de um POP (ex.: `size`, `money`).
-pub fn set_pop_scalar(
-    save: &mut Save,
+/// Caminho até o escalar de um campo do POP (ex.: `size`, `money`). A mutação é
+/// feita por `crate::app::set_scalar_at` (que registra undo).
+pub fn pop_scalar_path(
+    root: &Block,
     prov_root_index: usize,
     pop_item_index: usize,
     key: &str,
-    raw: &[u8],
-) -> bool {
-    let Some(Item::Pair {
-        value: Value::Block(pb),
-        ..
-    }) = save.root.items.get_mut(prov_root_index)
-    else {
-        return false;
-    };
-    let Some(Item::Pair {
-        value: Value::Block(pop),
-        ..
-    }) = pb.items.get_mut(pop_item_index)
-    else {
-        return false;
-    };
-    for item in &mut pop.items {
-        if let Item::Pair {
-            key: k,
-            value: Value::Scalar(s),
-            ..
-        } = item
-        {
-            if k.unquoted_bytes() == key.as_bytes() {
-                *s = Scalar::new(raw);
-                return true;
-            }
-        }
-    }
-    false
+) -> Option<Vec<usize>> {
+    let pop = pop_block(root, prov_root_index, pop_item_index)?;
+    let fi = pop.items.iter().position(|it| {
+        matches!(it,
+            Item::Pair { key: k, value: Value::Scalar(_), .. }
+            if k.unquoted_bytes() == key.as_bytes())
+    })?;
+    Some(vec![prov_root_index, pop_item_index, fi])
 }
 
-/// **Edição diff mínima** de uma entrada de distribuição (`ideology`/`issues`)
-/// de um POP, localizada pela chave inteira `id`. Troca só o `raw` daquele
-/// escalar; o resto do bloco fica byte-idêntico. `dist` é `"ideology"` ou
-/// `"issues"`.
-///
-/// Nota: NÃO renormaliza a soma para 100 — isso é decisão de domínio (Fase 4).
-/// A edição é puramente local, fiel ao princípio de diff mínimo (CLAUDE.md §2).
-pub fn set_pop_dist(
-    save: &mut Save,
+/// Caminho até a entrada de chave inteira `id` no sub-bloco `ideology`/`issues`
+/// (`dist`) de um POP. A edição (via `crate::app::set_scalar_at`) é local: NÃO
+/// renormaliza a soma para 100 — isso é oferecido como ação explícita na UI.
+pub fn pop_dist_path(
+    root: &Block,
     prov_root_index: usize,
     pop_item_index: usize,
     dist: &str,
     id: u32,
-    raw: &[u8],
-) -> bool {
-    let Some(Item::Pair {
-        value: Value::Block(pb),
+) -> Option<Vec<usize>> {
+    let pop = pop_block(root, prov_root_index, pop_item_index)?;
+    let di = pop.items.iter().position(|it| {
+        matches!(it,
+            Item::Pair { key, value: Value::Block(_), .. }
+            if key.unquoted_bytes() == dist.as_bytes())
+    })?;
+    let Item::Pair {
+        value: Value::Block(b),
         ..
-    }) = save.root.items.get_mut(prov_root_index)
+    } = &pop.items[di]
     else {
-        return false;
+        return None;
     };
-    let Some(Item::Pair {
-        value: Value::Block(pop),
-        ..
-    }) = pb.items.get_mut(pop_item_index)
-    else {
-        return false;
-    };
-    // Sub-bloco ideology={} / issues={}.
-    let block = pop.items.iter_mut().find_map(|it| match it {
-        Item::Pair {
-            key,
-            value: Value::Block(b),
-            ..
-        } if key.unquoted_bytes() == dist.as_bytes() => Some(b),
-        _ => None,
-    });
-    let Some(block) = block else { return false };
-    let id_bytes = id.to_string();
-    for item in &mut block.items {
-        if let Item::Pair {
-            key: k,
-            value: Value::Scalar(s),
-            ..
-        } = item
-        {
-            if k.unquoted_bytes() == id_bytes.as_bytes() {
-                *s = Scalar::new(raw);
-                return true;
-            }
+    let id_s = id.to_string();
+    let ei = b.items.iter().position(|it| {
+        matches!(it,
+            Item::Pair { key: k, value: Value::Scalar(_), .. }
+            if k.unquoted_bytes() == id_s.as_bytes())
+    })?;
+    Some(vec![prov_root_index, pop_item_index, di, ei])
+}
+
+/// IDs de província repetidos no save (devem ser únicos). Vazio = ok. Usado como
+/// aviso de validação ao carregar — não bloqueia nada.
+pub fn duplicate_ids(provinces: &[ProvinceRef]) -> Vec<u32> {
+    let mut seen = std::collections::HashSet::new();
+    let mut dups = Vec::new();
+    for p in provinces {
+        if !seen.insert(p.id) && !dups.contains(&p.id) {
+            dups.push(p.id);
         }
     }
-    false
+    dups
 }
 
 #[cfg(test)]
@@ -346,10 +314,23 @@ mod tests {
     fn edita_size_diff_minimo() {
         let mut save = vic2_save_core::parse(SAVE).unwrap();
         let idx = pops(&save.root, 0)[0].item_index;
-        assert!(set_pop_scalar(&mut save, 0, idx, "size", b"5000"));
+        let path = pop_scalar_path(&save.root, 0, idx, "size").unwrap();
+        crate::app::set_scalar_at(&mut save, &path, b"5000").unwrap();
         let out = vic2_save_core::serialize(&save);
         // round-trip muda só "902"→"5000".
         assert_eq!(out, SAVE.to_vec().replace_once(b"size=902", b"size=5000"));
+    }
+
+    #[test]
+    fn detecta_ids_duplicados() {
+        let two = b"1=\r\n{\r\n\tname=\"A\"\r\n}\r\n1=\r\n{\r\n\tname=\"B\"\r\n}\r\n2=\r\n{\r\n\tname=\"C\"\r\n}\r\n";
+        let save = vic2_save_core::parse(two).unwrap();
+        let provs = scan(&save.root);
+        assert_eq!(provs.len(), 3);
+        assert_eq!(duplicate_ids(&provs), vec![1]);
+        // Sem duplicatas → vazio.
+        let one = vic2_save_core::parse(SAVE).unwrap();
+        assert!(duplicate_ids(&scan(&one.root)).is_empty());
     }
 
     #[test]
@@ -357,12 +338,12 @@ mod tests {
         let mut save = vic2_save_core::parse(SAVE).unwrap();
         let idx = pops(&save.root, 0)[0].item_index;
         // Troca a ideologia de id 6 de 90.000 → 50.000.
-        assert!(set_pop_dist(&mut save, 0, idx, "ideology", 6, b"50.000"));
+        let path = pop_dist_path(&save.root, 0, idx, "ideology", 6).unwrap();
+        crate::app::set_scalar_at(&mut save, &path, b"50.000").unwrap();
         let out = vic2_save_core::serialize(&save);
         assert_eq!(out, SAVE.to_vec().replace_once(b"6=90.000", b"6=50.000"));
-        // Id inexistente não muda nada.
-        let mut save2 = vic2_save_core::parse(SAVE).unwrap();
-        assert!(!set_pop_dist(&mut save2, 0, idx, "ideology", 99, b"1.000"));
+        // Id inexistente não tem caminho.
+        assert!(pop_dist_path(&save.root, 0, idx, "ideology", 99).is_none());
     }
 
     // Helper de teste: substitui a primeira ocorrência de um padrão de bytes.

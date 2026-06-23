@@ -93,6 +93,15 @@ struct SearchHit {
     preview: String,
 }
 
+/// Uma edição reversível: troca do `raw` do escalar em `path`. Como nossos
+/// editores nunca inserem/removem itens (só substituem escalares), o `path`
+/// permanece válido para desfazer/refazer.
+struct EditOp {
+    path: Vec<usize>,
+    old: Box<[u8]>,
+    new: Box<[u8]>,
+}
+
 struct Meta {
     len: usize,
     parse_ms: u128,
@@ -148,6 +157,10 @@ pub struct EditorApp {
     selected_province: Option<usize>,
     /// `item_index` (dentro do bloco da província) do POP selecionado.
     selected_pop: Option<usize>,
+
+    // Histórico de edições (Fase 4).
+    undo_stack: Vec<EditOp>,
+    redo_stack: Vec<EditOp>,
 }
 
 impl EditorApp {
@@ -188,6 +201,8 @@ impl EditorApp {
             province_filter: String::new(),
             selected_province: None,
             selected_pop: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
         };
         if let Some(p) = initial {
             app.start_load(&cc.egui_ctx, p);
@@ -245,6 +260,10 @@ impl EditorApp {
                 self.selected_province = None;
                 self.selected_pop = None;
                 self.view = View::Dashboard;
+                self.undo_stack.clear();
+                self.redo_stack.clear();
+                // Validação informativa: IDs de província devem ser únicos.
+                let dups = province::duplicate_ids(&self.provinces);
                 self.save = Some(l.save);
                 self.meta = Some(Meta {
                     len: l.len,
@@ -259,7 +278,17 @@ impl EditorApp {
                 self.rows_dirty = true;
                 self.search_results.clear();
                 self.search_active = false;
-                self.toast = Some(("save carregado".into(), Color32::LIGHT_GREEN));
+                self.toast = if dups.is_empty() {
+                    Some(("save carregado".into(), Color32::LIGHT_GREEN))
+                } else {
+                    Some((
+                        format!(
+                            "save carregado · ⚠ {} id(s) de província repetidos",
+                            dups.len()
+                        ),
+                        Color32::from_rgb(240, 200, 80),
+                    ))
+                };
                 self.loading = None;
             }
             Ok(Err(e)) => {
@@ -297,9 +326,30 @@ impl EditorApp {
             ));
             return;
         }
+        // Backup: se já existe um arquivo no destino, preserva a versão anterior
+        // em `<nome>.bak` antes de sobrescrever (rede de segurança da Fase 4).
+        let mut backed_up = false;
+        if path.exists() {
+            let bak = backup_path(&path);
+            match std::fs::copy(&path, &bak) {
+                Ok(_) => backed_up = true,
+                Err(e) => {
+                    self.toast = Some((
+                        format!("ABORTADO: falha ao criar backup .bak: {e}"),
+                        Color32::LIGHT_RED,
+                    ));
+                    return;
+                }
+            }
+        }
         match std::fs::write(&path, &out) {
             Ok(()) => {
-                self.toast = Some((format!("salvo: {}", path.display()), Color32::LIGHT_GREEN));
+                let msg = if backed_up {
+                    format!("salvo (backup .bak criado): {}", path.display())
+                } else {
+                    format!("salvo: {}", path.display())
+                };
+                self.toast = Some((msg, Color32::LIGHT_GREEN));
                 self.path = Some(path);
                 self.dirty = false;
             }
@@ -393,21 +443,65 @@ impl EditorApp {
             return;
         }
         let bytes = encoded.into_owned();
-        let Some(save) = &mut self.save else { return };
-        match item_at_mut(&mut save.root, path) {
-            Some(Item::Pair {
-                value: Value::Scalar(s),
-                ..
-            }) => *s = Scalar::new(&bytes),
-            Some(Item::Scalar { scalar, .. }) => *scalar = Scalar::new(&bytes),
-            _ => {
-                self.toast = Some(("o alvo não é um escalar".into(), Color32::LIGHT_RED));
-                return;
-            }
+        if self.record_set(path.to_vec(), bytes) {
+            self.toast = Some(("valor aplicado (diff mínimo)".into(), Color32::LIGHT_GREEN));
+        } else {
+            self.toast = Some(("o alvo não é um escalar".into(), Color32::LIGHT_RED));
         }
+    }
+
+    /// Ponto único de mutação da AST: troca o `raw` do escalar em `path` por
+    /// `new`, empurra a operação para a pilha de undo (coalescendo edições
+    /// consecutivas ao mesmo caminho, p/ ex. arrastar um `DragValue` = 1 undo) e
+    /// limpa o redo. Retorna `false` se o alvo não é um escalar ou nada mudou.
+    fn record_set(&mut self, path: Vec<usize>, new: Vec<u8>) -> bool {
+        let Some(save) = self.save.as_mut() else {
+            return false;
+        };
+        let Some(old) = set_scalar_at(save, &path, &new) else {
+            return false;
+        };
+        if *old == *new.as_slice() {
+            return false; // no-op: não polui o histórico
+        }
+        match self.undo_stack.last_mut() {
+            Some(top) if top.path == path => top.new = new.into_boxed_slice(),
+            _ => self.undo_stack.push(EditOp {
+                path,
+                old,
+                new: new.into_boxed_slice(),
+            }),
+        }
+        self.redo_stack.clear();
         self.dirty = true;
         self.rows_dirty = true;
-        self.toast = Some(("valor aplicado (diff mínimo)".into(), Color32::LIGHT_GREEN));
+        true
+    }
+
+    fn undo(&mut self) {
+        let Some(op) = self.undo_stack.pop() else {
+            return;
+        };
+        if let Some(save) = self.save.as_mut() {
+            set_scalar_at(save, &op.path, &op.old);
+        }
+        self.redo_stack.push(op);
+        self.dirty = true;
+        self.rows_dirty = true;
+        self.toast = Some(("desfeito".into(), Color32::LIGHT_BLUE));
+    }
+
+    fn redo(&mut self) {
+        let Some(op) = self.redo_stack.pop() else {
+            return;
+        };
+        if let Some(save) = self.save.as_mut() {
+            set_scalar_at(save, &op.path, &op.new);
+        }
+        self.undo_stack.push(op);
+        self.dirty = true;
+        self.rows_dirty = true;
+        self.toast = Some(("refeito".into(), Color32::LIGHT_BLUE));
     }
 
     fn path_label(&self, path: &[usize]) -> String {
@@ -515,6 +609,29 @@ impl EditorApp {
                     self.save_as();
                 }
             });
+            ui.separator();
+            let mut do_undo = false;
+            let mut do_redo = false;
+            ui.add_enabled_ui(!self.undo_stack.is_empty(), |ui| {
+                if ui.button("↶ Desfazer").on_hover_text("Ctrl+Z").clicked() {
+                    do_undo = true;
+                }
+            });
+            ui.add_enabled_ui(!self.redo_stack.is_empty(), |ui| {
+                if ui
+                    .button("↷ Refazer")
+                    .on_hover_text("Ctrl+Shift+Z")
+                    .clicked()
+                {
+                    do_redo = true;
+                }
+            });
+            if do_undo {
+                self.undo();
+            }
+            if do_redo {
+                self.redo();
+            }
             ui.separator();
             match &self.path {
                 Some(p) => {
@@ -981,23 +1098,45 @@ impl EditorApp {
                     .num_columns(2)
                     .spacing([16.0, 8.0])
                     .show(ui, |ui| {
+                        const NN: std::ops::RangeInclusive<f64> = 0.0..=f64::MAX;
                         if let Some(v) = summary.money {
-                            num_row(ui, "💰 Tesouro (£)", v, 50.0, "money", &mut edits);
+                            // Tesouro pode ficar negativo (dívida); só avisamos.
+                            num_row(
+                                ui,
+                                "💰 Tesouro (£)",
+                                v,
+                                50.0,
+                                "money",
+                                f64::MIN..=f64::MAX,
+                                &mut edits,
+                            );
+                            if v < 0.0 {
+                                ui.label("⚠ negativo");
+                                ui.end_row();
+                            }
                         }
                         if let Some(v) = summary.prestige {
-                            num_row(ui, "⭐ Prestígio", v, 0.5, "prestige", &mut edits);
+                            num_row(ui, "⭐ Prestígio", v, 0.5, "prestige", NN, &mut edits);
                         }
                         if let Some(v) = summary.badboy {
-                            num_row(ui, "☠ Infâmia", v, 0.1, "badboy", &mut edits);
+                            num_row(ui, "☠ Infâmia", v, 0.1, "badboy", NN, &mut edits);
                         }
                         if let Some(v) = summary.research_points {
-                            num_row(ui, "🔬 Pesquisa", v, 0.5, "research_points", &mut edits);
+                            num_row(ui, "🔬 Pesquisa", v, 0.5, "research_points", NN, &mut edits);
                         }
                         if let Some(v) = summary.tax_base {
-                            num_row(ui, "🏦 Base tributária", v, 5.0, "tax_base", &mut edits);
+                            num_row(ui, "🏦 Base tributária", v, 5.0, "tax_base", NN, &mut edits);
                         }
                         if let Some(v) = summary.plurality {
-                            num_row(ui, "🗳 Pluralidade (%)", v, 0.2, "plurality", &mut edits);
+                            num_row(
+                                ui,
+                                "🗳 Pluralidade (%)",
+                                v,
+                                0.2,
+                                "plurality",
+                                0.0..=100.0,
+                                &mut edits,
+                            );
                         }
                         // Civilizado (yes/no).
                         ui.label("📜 Civilizado");
@@ -1100,22 +1239,34 @@ impl EditorApp {
                 }
             });
 
-        // Aplica as edições (diff mínimo). Valores são ASCII → CP1252 trivial.
+        // Localiza os caminhos (borrow imutável) e aplica via `record_set`
+        // (mutação + histórico de undo). Valores são ASCII → CP1252 trivial.
         if !edits.is_empty() || !tech_edits.is_empty() {
-            if let Some(save) = self.save.as_mut() {
+            let mut ops: Vec<(Vec<usize>, Vec<u8>)> = Vec::new();
+            if let Some(save) = &self.save {
                 for (key, val) in &edits {
                     let (enc, _, unmappable) = WINDOWS_1252.encode(val);
                     if unmappable {
                         continue;
                     }
-                    country::set_field(save, root_index, key, &enc);
+                    if let Some(path) = country::field_path(&save.root, root_index, key) {
+                        ops.push((path, enc.into_owned()));
+                    }
                 }
                 for (name, researched) in &tech_edits {
-                    country::set_tech(save, root_index, name, *researched);
+                    if let Some(path) = country::tech_path(&save.root, root_index, name) {
+                        let v = if *researched {
+                            b"1".to_vec()
+                        } else {
+                            b"0".to_vec()
+                        };
+                        ops.push((path, v));
+                    }
                 }
             }
-            self.dirty = true;
-            self.rows_dirty = true;
+            for (path, bytes) in ops {
+                self.record_set(path, bytes);
+            }
         }
 
         if goto_tree {
@@ -1294,15 +1445,25 @@ impl EditorApp {
                         if let Some(sz) = summary.size {
                             ui.label("👥 Tamanho");
                             let mut v = sz;
-                            if ui.add(egui::DragValue::new(&mut v).speed(10.0)).changed() {
-                                pop_edits.push(("size", v.max(0).to_string()));
+                            if ui
+                                .add(egui::DragValue::new(&mut v).speed(10.0).range(0..=i64::MAX))
+                                .changed()
+                            {
+                                pop_edits.push(("size", v.to_string()));
                             }
                             ui.end_row();
                         }
                         if let Some(m) = summary.money {
                             ui.label("💰 Dinheiro");
                             let mut v = m;
-                            if ui.add(egui::DragValue::new(&mut v).speed(1.0)).changed() {
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut v)
+                                        .speed(1.0)
+                                        .range(0.0..=f64::MAX),
+                                )
+                                .changed()
+                            {
                                 pop_edits.push(("money", fmt_f64_token(v)));
                             }
                             ui.end_row();
@@ -1326,27 +1487,31 @@ impl EditorApp {
             });
         });
 
-        // Aplica as edições do POP (diff mínimo) ao alvo renderizado no detalhe.
+        // Localiza caminhos e aplica via `record_set` (mutação + undo).
         if !pop_edits.is_empty() || !dist_edits.is_empty() {
-            if let (Some(pi), Some(popi), Some(save)) =
-                (prov_root_index, detail_pop, self.save.as_mut())
-            {
+            let mut ops: Vec<(Vec<usize>, Vec<u8>)> = Vec::new();
+            if let (Some(pi), Some(popi), Some(save)) = (prov_root_index, detail_pop, &self.save) {
                 for (key, val) in &pop_edits {
                     let (enc, _, unmappable) = WINDOWS_1252.encode(val);
                     if unmappable {
                         continue;
                     }
-                    province::set_pop_scalar(save, pi, popi, key, &enc);
+                    if let Some(path) = province::pop_scalar_path(&save.root, pi, popi, key) {
+                        ops.push((path, enc.into_owned()));
+                    }
                 }
                 for (dist, id, val) in &dist_edits {
                     let (enc, _, unmappable) = WINDOWS_1252.encode(val);
                     if unmappable {
                         continue;
                     }
-                    province::set_pop_dist(save, pi, popi, dist, *id, &enc);
+                    if let Some(path) = province::pop_dist_path(&save.root, pi, popi, dist, *id) {
+                        ops.push((path, enc.into_owned()));
+                    }
                 }
-                self.dirty = true;
-                self.rows_dirty = true;
+            }
+            for (path, bytes) in ops {
+                self.record_set(path, bytes);
             }
         }
     }
@@ -1364,6 +1529,28 @@ impl EditorApp {
 impl eframe::App for EditorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_loading(ctx);
+
+        // Atalhos de teclado (Fase 4): undo/redo e salvar.
+        if self.save.is_some() {
+            let (undo, redo, save) = ctx.input_mut(|i| {
+                let undo = i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z);
+                let redo = i.consume_key(
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                    egui::Key::Z,
+                ) || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y);
+                let save = i.consume_key(egui::Modifiers::COMMAND, egui::Key::S);
+                (undo, redo, save)
+            });
+            if undo {
+                self.undo();
+            }
+            if redo {
+                self.redo();
+            }
+            if save && self.dirty && self.path.is_some() {
+                self.save_current();
+            }
+        }
 
         egui::TopBottomPanel::top("menu").show(ctx, |ui| self.ui_menu(ui, ctx));
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| self.ui_status(ui));
@@ -1419,17 +1606,22 @@ fn section_header(ui: &mut egui::Ui, text: &str) {
 
 /// Linha de grade com rótulo + `DragValue`; registra a edição (chave→token) se
 /// o valor mudou. O token preserva o estilo `.000` do jogo para inteiros.
+/// `range` é a guarda de domínio (ex.: pluralidade 0–100; tributos ≥ 0).
 fn num_row(
     ui: &mut egui::Ui,
     label: &str,
     value: f64,
     speed: f64,
     key: &str,
+    range: std::ops::RangeInclusive<f64>,
     edits: &mut Vec<(String, String)>,
 ) {
     ui.label(label);
     let mut v = value;
-    if ui.add(egui::DragValue::new(&mut v).speed(speed)).changed() {
+    if ui
+        .add(egui::DragValue::new(&mut v).speed(speed).range(range))
+        .changed()
+    {
         edits.push((key.to_string(), fmt_f64_token(v)));
     }
     ui.end_row();
@@ -1471,6 +1663,28 @@ fn dist_grid(
                 ui.end_row();
             }
         });
+
+    // Guarda de domínio: a distribuição deveria somar 100%. Mostra a soma e,
+    // se destoar, oferece normalizar (escala proporcional) como ação explícita.
+    let sum: f64 = bars.iter().map(|(_, _, p)| *p).sum();
+    let ok = (sum - 100.0).abs() < 0.1;
+    ui.horizontal(|ui| {
+        let col = if ok {
+            theme::FAINT
+        } else {
+            Color32::from_rgb(240, 200, 80)
+        };
+        ui.label(
+            egui::RichText::new(format!("Σ {sum:.1}%"))
+                .color(col)
+                .size(12.0),
+        );
+        if !ok && sum > 0.0 && ui.small_button("⚖ Normalizar p/ 100%").clicked() {
+            for (id, _, pct) in bars {
+                edits.push((dist, *id, fmt_f64_token(pct / sum * 100.0)));
+            }
+        }
+    });
 }
 
 /// Grade responsiva de cartões de métrica (modo visualização do dashboard). O
@@ -1659,6 +1873,37 @@ fn item_at<'a>(block: &'a Block, path: &[usize]) -> Option<&'a Item> {
     child_block(item).and_then(|b| item_at(b, rest))
 }
 
+/// Mutação genérica por caminho: troca o `raw` do escalar em `path` e devolve o
+/// `raw` anterior (para undo). `None` se o alvo não existe ou não é escalar.
+/// Único lugar que escreve na AST — domínio (country/province) só localiza.
+pub(crate) fn set_scalar_at(save: &mut Save, path: &[usize], raw: &[u8]) -> Option<Box<[u8]>> {
+    match item_at_mut(&mut save.root, path)? {
+        Item::Pair {
+            value: Value::Scalar(s),
+            ..
+        } => {
+            let old = s.raw.clone();
+            *s = Scalar::new(raw);
+            Some(old)
+        }
+        Item::Scalar { scalar, .. } => {
+            let old = scalar.raw.clone();
+            *scalar = Scalar::new(raw);
+            Some(old)
+        }
+        _ => None,
+    }
+}
+
+/// Caminho do backup `<arquivo>.bak` ao lado do save (ex.: `uk.v2` → `uk.v2.bak`).
+fn backup_path(path: &std::path::Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    path.with_file_name(format!("{name}.bak"))
+}
+
 fn item_at_mut<'a>(block: &'a mut Block, path: &[usize]) -> Option<&'a mut Item> {
     let (idx, rest) = path.split_first()?;
     let item = block.items.get_mut(*idx)?;
@@ -1677,4 +1922,34 @@ fn count_nodes(block: &Block) -> usize {
         }
     }
     n
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// O alicerce do undo: aplicar uma edição e depois regravar o `raw` antigo
+    /// devolvido por `set_scalar_at` reproduz o arquivo byte-idêntico.
+    #[test]
+    fn set_scalar_at_e_reversivel_byte_a_byte() {
+        let input = b"ENG=\r\n{\r\n\tmoney=100.000\r\n\tplayer=\"ENG\"\r\n}\r\n";
+        let mut save = vic2_save_core::parse(input).unwrap();
+        let path = vec![0, 0]; // ENG → money
+        let old = set_scalar_at(&mut save, &path, b"999").unwrap();
+        assert_eq!(&*old, b"100.000");
+        assert_ne!(vic2_save_core::serialize(&save), input);
+        // "undo": regrava o raw antigo → idêntico ao original.
+        set_scalar_at(&mut save, &path, &old).unwrap();
+        assert_eq!(vic2_save_core::serialize(&save), input);
+        // Caminho que aponta para um bloco (não-escalar) não é editável.
+        assert!(set_scalar_at(&mut save, &[0], b"x").is_none());
+    }
+
+    #[test]
+    fn backup_path_anexa_bak() {
+        assert_eq!(
+            backup_path(std::path::Path::new("/saves/uk.v2")),
+            PathBuf::from("/saves/uk.v2.bak")
+        );
+    }
 }

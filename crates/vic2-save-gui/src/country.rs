@@ -4,7 +4,7 @@
 //! `raw` do escalar alvo (CLAUDE.md §2, §5).
 
 use encoding_rs::WINDOWS_1252;
-use vic2_save_core::{Block, Item, Save, Scalar, Value};
+use vic2_save_core::{Block, Item, Scalar, Value};
 
 /// Ponteiro para um bloco de país no topo do save.
 pub struct CountryRef {
@@ -127,32 +127,17 @@ pub fn field_str(root: &Block, root_index: usize, key: &str) -> Option<String> {
     str_of(country_block(root, root_index)?, key)
 }
 
-/// **Edição diff mínima**: substitui o `raw` do escalar do campo `key` no bloco
-/// do país por `raw`. Não cria campos novos (retorna `false` se ausente) e não
-/// toca em nenhum outro byte. `raw` deve ser o token bruto já em CP1252 (sem
-/// aspas para barewords/números).
-pub fn set_field(save: &mut Save, root_index: usize, key: &str, raw: &[u8]) -> bool {
-    let Some(Item::Pair {
-        value: Value::Block(block),
-        ..
-    }) = save.root.items.get_mut(root_index)
-    else {
-        return false;
-    };
-    for item in &mut block.items {
-        if let Item::Pair {
-            key: k,
-            value: Value::Scalar(s),
-            ..
-        } = item
-        {
-            if k.unquoted_bytes() == key.as_bytes() {
-                *s = Scalar::new(raw);
-                return true;
-            }
-        }
-    }
-    false
+/// Caminho (índices na AST) até o escalar do campo `key` no bloco do país, ou
+/// `None` se ausente/não-escalar. A mutação em si é feita por
+/// `crate::app::set_scalar_at`, que registra undo. Não cria campos novos.
+pub fn field_path(root: &Block, root_index: usize, key: &str) -> Option<Vec<usize>> {
+    let block = country_block(root, root_index)?;
+    let item_index = block.items.iter().position(|item| {
+        matches!(item,
+            Item::Pair { key: k, value: Value::Scalar(_), .. }
+            if k.unquoted_bytes() == key.as_bytes())
+    })?;
+    Some(vec![root_index, item_index])
 }
 
 /// Sub-bloco `technology` do país.
@@ -199,62 +184,61 @@ pub fn technologies(root: &Block, root_index: usize) -> Vec<(String, bool)> {
     out
 }
 
-/// **Edição diff mínima** de uma tech: troca só o 1º escalar (`1`/`0`) do bloco
-/// `nome={..}`, preservando o progresso. `false` se a tech não existe no país.
-pub fn set_tech(save: &mut Save, root_index: usize, tech_name: &str, researched: bool) -> bool {
-    let Some(Item::Pair {
-        value: Value::Block(cblock),
+/// Caminho até o 1º escalar posicional (`1`/`0` = "pesquisada") do bloco
+/// `nome={..}` da tech. O token de progresso fica intacto na edição.
+pub fn tech_path(root: &Block, root_index: usize, tech_name: &str) -> Option<Vec<usize>> {
+    let cblock = country_block(root, root_index)?;
+    let tech_idx = cblock.items.iter().position(|it| {
+        matches!(it,
+            Item::Pair { key, value: Value::Block(_), .. }
+            if key.unquoted_bytes() == b"technology")
+    })?;
+    let Item::Pair {
+        value: Value::Block(tech),
         ..
-    }) = save.root.items.get_mut(root_index)
+    } = &cblock.items[tech_idx]
     else {
-        return false;
+        return None;
     };
-    let Some(tech) = cblock.items.iter_mut().find_map(|it| match it {
-        Item::Pair {
-            key,
-            value: Value::Block(b),
-            ..
-        } if key.unquoted_bytes() == b"technology" => Some(b),
-        _ => None,
-    }) else {
-        return false;
+    let entry_idx = tech.items.iter().position(|it| {
+        matches!(it,
+            Item::Pair { key, value: Value::Block(_), .. }
+            if key.unquoted_bytes() == tech_name.as_bytes())
+    })?;
+    let Item::Pair {
+        value: Value::Block(b),
+        ..
+    } = &tech.items[entry_idx]
+    else {
+        return None;
     };
-    for item in &mut tech.items {
-        if let Item::Pair {
-            key,
-            value: Value::Block(b),
-            ..
-        } = item
-        {
-            if key.unquoted_bytes() == tech_name.as_bytes() {
-                for inner in &mut b.items {
-                    if let Item::Scalar { scalar, .. } = inner {
-                        *scalar = Scalar::new(if researched { b"1" } else { b"0" });
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
+    let scalar_idx = b
+        .items
+        .iter()
+        .position(|it| matches!(it, Item::Scalar { .. }))?;
+    Some(vec![root_index, tech_idx, entry_idx, scalar_idx])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    use crate::app::set_scalar_at;
+
     #[test]
     fn set_field_e_diff_minimo() {
         let input = b"ENG=\r\n{\r\n\tmoney=100.000\r\n\tprestige=5.000\r\n}\r\n";
         let mut save = vic2_save_core::parse(input).unwrap();
-        assert!(set_field(&mut save, 0, "money", b"999"));
+        let path = field_path(&save.root, 0, "money").unwrap();
+        let old = set_scalar_at(&mut save, &path, b"999").unwrap();
+        assert_eq!(&*old, b"100.000");
         // Só `money` mudou; `prestige` e toda a formatação intactos.
         assert_eq!(
             vic2_save_core::serialize(&save),
             b"ENG=\r\n{\r\n\tmoney=999\r\n\tprestige=5.000\r\n}\r\n"
         );
-        // Campo inexistente é no-op (não cria nada).
-        assert!(!set_field(&mut save, 0, "inexistente", b"1"));
+        // Campo inexistente não tem caminho (não cria nada).
+        assert!(field_path(&save.root, 0, "inexistente").is_none());
     }
 
     #[test]
@@ -266,7 +250,8 @@ mod tests {
             technologies(&save.root, 0),
             vec![("flintlock_rifles".to_string(), false)]
         );
-        assert!(set_tech(&mut save, 0, "flintlock_rifles", true));
+        let path = tech_path(&save.root, 0, "flintlock_rifles").unwrap();
+        set_scalar_at(&mut save, &path, b"1").unwrap();
         // Só o `0`→`1` mudou; o progresso `0.500` ficou intacto.
         assert_eq!(
             vic2_save_core::serialize(&save),
@@ -297,7 +282,8 @@ mod tests {
             .find(|c| c.tag == tag)
             .unwrap()
             .root_index;
-        assert!(set_field(&mut save, idx, "money", b"1.000"));
+        let path = field_path(&save.root, idx, "money").unwrap();
+        set_scalar_at(&mut save, &path, b"1.000").unwrap();
 
         let out = vic2_save_core::serialize(&save);
         assert_ne!(out, bytes);
